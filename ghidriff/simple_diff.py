@@ -1,3 +1,4 @@
+# Modified for PatchLens (2026-10-25, 2026-11-17); see PATCHLENS.md. Licensed under GPL-3.0 like upstream.
 import hashlib
 
 from typing import List, Tuple, TYPE_CHECKING

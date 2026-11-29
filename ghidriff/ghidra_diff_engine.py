@@ -1,3 +1,4 @@
+# Modified for PatchLens (2026-10-25, 2026-11-17); see PATCHLENS.md. Licensed under GPL-3.0 like upstream.
 from abc import ABCMeta, abstractmethod
 from pathlib import Path
 import json

@@ -1,4 +1,4 @@
-__version__ = '1.0.0'
+__version__ = '1.0.0+patchlens'
 __author__ = 'clearbluejar'
 
 # Expose API
