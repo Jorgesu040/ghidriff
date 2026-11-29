@@ -324,7 +324,7 @@ class StructualGraphDiff(GhidraDiffEngine):
             if found:
                 matched.append(sym)
                 matched.append(sym2)
-                matches.append([sym, sym2, [match_type]])
+                matches.append([sym2, sym, [match_type]])
             else:
                 self.logger.info(f"Added func found: {sym}")
                 unmatched.append(sym)
