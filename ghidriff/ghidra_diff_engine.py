@@ -159,6 +159,8 @@ class GhidraDiffEngine(GhidriffMarkdown, metaclass=ABCMeta):
 
         # Global instance var to store symbol lookup results
         self.esym_memo = {}
+        self.esym_memo_options = {}
+        self.esym_memo_locks = {}
 
         # set instance preferences
         self.force_analysis = force_analysis
@@ -386,125 +388,132 @@ class GhidraDiffEngine(GhidriffMarkdown, metaclass=ABCMeta):
 
         from ghidra.program.model.symbol import SymbolType
 
-        # key = f'{sym.iD}-{sym.program.name}-{get_decomp_info}-{use_calling_counts}'
         key = f'{sym.iD}-{sym.program.name}'
+        # Serializar solo las consultas de un mismo símbolo, no todos los símbolos.
+        with self.esym_memo_locks.setdefault(key, Lock()):
+            cached_options = self.esym_memo_options.get(key, (False, False))
+            get_decomp_info = get_decomp_info or cached_options[0]
+            use_calling_counts = use_calling_counts or cached_options[1]
 
-        if key not in self.esym_memo:
+            # Una entrada de metadatos no satisface una petición de descompilación.
+            if key not in self.esym_memo or cached_options != (get_decomp_info, use_calling_counts):
 
-            from ghidra.util.task import ConsoleTaskMonitor
+                from ghidra.util.task import ConsoleTaskMonitor
 
-            monitor = ConsoleTaskMonitor()
-            prog = sym.program
-            func: 'ghidra.program.model.listing.Function' = prog.functionManager.getFunctionAt(sym.address)
+                monitor = ConsoleTaskMonitor()
+                prog = sym.program
+                func: 'ghidra.program.model.listing.Function' = prog.functionManager.getFunctionAt(sym.address)
 
-            if not sym.symbolType == SymbolType.FUNCTION:
+                if not sym.symbolType == SymbolType.FUNCTION:
 
-                # process symbol
+                    # process symbol
 
-                calling = set()
-                ref_types = set()
+                    calling = set()
+                    ref_types = set()
 
-                for ref in sym.references:
-                    ref_types.add(ref.getReferenceType().toString())
-                    f = prog.getFunctionManager().getFunctionContaining(ref.getFromAddress())
-                    if f:
-                        calling.add(f.getName())
+                    for ref in sym.references:
+                        ref_types.add(ref.getReferenceType().toString())
+                        f = prog.getFunctionManager().getFunctionContaining(ref.getFromAddress())
+                        if f:
+                            calling.add(f.getName())
 
-                calling = list(calling)
-                ref_types = list(ref_types)
+                    calling = list(calling)
+                    ref_types = list(ref_types)
 
-                if sym.parentSymbol is not None:
-                    parent = str(sym.parentSymbol)
+                    if sym.parentSymbol is not None:
+                        parent = str(sym.parentSymbol)
+                    else:
+                        parent = None
+
+                    self.esym_memo[key] = {'name': sym.getName(), 'fullname': sym.getName(True), 'parent':  parent, 'refcount': sym.getReferenceCount(), 'reftypes': ref_types,  'calling': calling,
+                                           'address': str(sym.getAddress()), 'sym_type': str(sym.getSymbolType()), 'sym_source': str(sym.source), 'external': sym.external}
                 else:
-                    parent = None
+                    # proces function
 
-                self.esym_memo[key] = {'name': sym.getName(), 'fullname': sym.getName(True), 'parent':  parent, 'refcount': sym.getReferenceCount(), 'reftypes': ref_types,  'calling': calling,
-                                       'address': str(sym.getAddress()), 'sym_type': str(sym.getSymbolType()), 'sym_source': str(sym.source), 'external': sym.external}
-            else:
-                # proces function
+                    instructions = []
+                    mnemonics = []
+                    blocks = []
+                    called_funcs = []
+                    calling_funcs = []
+                    code = ''
 
-                instructions = []
-                mnemonics = []
-                blocks = []
-                called_funcs = []
-                calling_funcs = []
-                code = ''
+                    if get_decomp_info:
 
-                if get_decomp_info:
+                        code_units = func.getProgram().getListing().getCodeUnits(func.getBody(), True)
 
-                    code_units = func.getProgram().getListing().getCodeUnits(func.getBody(), True)
-
-                    # instruction and mnemonic bulker
-                    for code in code_units:
-                        instructions.append(str(code))
-                        mnemonics.append(str(code.getMnemonicString))
-
-                    from ghidra.program.model.block import BasicBlockModel
-
-                    # Basic Block Bulker
-                    basic_model = BasicBlockModel(func.getProgram(), True)
-                    basic_blocks = basic_model.getCodeBlocksContaining(func.getBody(), monitor)
-
-                    for block in basic_blocks:
-                        code_units = func.getProgram().getListing().getCodeUnits(block, True)
-                        units = []
+                        # instruction and mnemonic bulker
                         for code in code_units:
-                            units.append(str(code.mnemonicString))
+                            instructions.append(str(code))
+                            mnemonics.append(str(code.getMnemonicString))
 
-                        # sort - This case handles the case for compiler optimizations
-                        blocks.extend(sorted(units))
+                        from ghidra.program.model.block import BasicBlockModel
 
-                    if not func.external:
-                        error, code = self.decompile_func(func.program, func, timeout,)
+                        # Basic Block Bulker
+                        basic_model = BasicBlockModel(func.getProgram(), True)
+                        basic_blocks = basic_model.getCodeBlocksContaining(func.getBody(), monitor)
 
-                        if error:
-                            err = f'Failed to decompile {func.program} {func} : {error}'
-                            self.logger.warn(err)
-                            code = err
+                        for block in basic_blocks:
+                            code_units = func.getProgram().getListing().getCodeUnits(block, True)
+                            units = []
+                            for code in code_units:
+                                units.append(str(code.mnemonicString))
 
-                if use_calling_counts:
-                    MAX_FUNC_REFS = 200
+                            # sort - This case handles the case for compiler optimizations
+                            blocks.extend(sorted(units))
 
-                    for f in func.getCalledFunctions(monitor):
-                        count = 0
-                        ref_count = len(f.symbol.references)
+                        if not func.external:
+                            error, code = self.decompile_func(func.program, func, timeout,)
 
-                        if ref_count > MAX_FUNC_REFS:
-                            self.logger.debug(f'Skipping {func} count calling, too many refs: {ref_count}')
+                            if error:
+                                err = f'Failed to decompile {func.program} {func} : {error}'
+                                self.logger.warn(err)
+                                code = err
+
+                    if use_calling_counts:
+                        MAX_FUNC_REFS = 200
+
+                        for f in func.getCalledFunctions(monitor):
+                            count = 0
+                            ref_count = len(f.symbol.references)
+
+                            if ref_count > MAX_FUNC_REFS:
+                                self.logger.debug(f'Skipping {func} count calling, too many refs: {ref_count}')
+                                called_funcs.append(f'{f}')
+                            else:
+                                for ref in f.symbol.references:
+                                    if func.getBody().contains(ref.getFromAddress(), ref.getFromAddress()):
+                                        count += 1
+                                called_funcs.append(f'{f}-{count}')
+
+                        for f in func.getCallingFunctions(monitor):
+                            count = 0
+                            ref_count = len(f.symbol.references)
+
+                            if ref_count > MAX_FUNC_REFS:
+                                self.logger.debug(f'Skipping {func} count calling, too many refs: {ref_count}')
+                                calling_funcs.append(f'{f}')
+                            else:
+                                for ref in func.symbol.references:
+                                    if f.getBody().contains(ref.getFromAddress(), ref.getFromAddress()):
+                                        count += 1
+                                calling_funcs.append(f'{f}-{count}')
+                    else:
+                        for f in func.getCalledFunctions(monitor):
                             called_funcs.append(f'{f}')
-                        else:
-                            for ref in f.symbol.references:
-                                if func.getBody().contains(ref.getFromAddress(), ref.getFromAddress()):
-                                    count += 1
-                            called_funcs.append(f'{f}-{count}')
-
-                    for f in func.getCallingFunctions(monitor):
-                        count = 0
-                        ref_count = len(f.symbol.references)
-
-                        if ref_count > MAX_FUNC_REFS:
-                            self.logger.debug(f'Skipping {func} count calling, too many refs: {ref_count}')
+                        for f in func.getCallingFunctions(monitor):
                             calling_funcs.append(f'{f}')
-                        else:
-                            for ref in func.symbol.references:
-                                if f.getBody().contains(ref.getFromAddress(), ref.getFromAddress()):
-                                    count += 1
-                            calling_funcs.append(f'{f}-{count}')
-                else:
-                    for f in func.getCalledFunctions(monitor):
-                        called_funcs.append(f'{f}')
-                    for f in func.getCallingFunctions(monitor):
-                        calling_funcs.append(f'{f}')
 
-                called_funcs = sorted(called_funcs)
-                calling_funcs = sorted(calling_funcs)
-                parent_namespace = sym.getParentNamespace().toString().split('@')[0]
+                    called_funcs = sorted(called_funcs)
+                    calling_funcs = sorted(calling_funcs)
+                    parent_namespace = sym.getParentNamespace().toString().split('@')[0]
 
-                self.esym_memo[key] = {'name': sym.getName(), 'fullname': sym.getName(True),  'parent':  parent_namespace, 'refcount': sym.getReferenceCount(), 'length': func.body.numAddresses, 'called': called_funcs,
-                                       'calling': calling_funcs, 'paramcount': func.parameterCount, 'address': str(sym.getAddress()), 'sig': str(func.getSignature(False)), 'code': code,
-                                       'instructions': instructions, 'mnemonics': mnemonics, 'blocks': blocks, 'sym_type': str(sym.getSymbolType()), 'sym_source': str(sym.source), 'external': sym.external}
+                    self.esym_memo[key] = {'name': sym.getName(), 'fullname': sym.getName(True),  'parent':  parent_namespace, 'refcount': sym.getReferenceCount(), 'length': func.body.numAddresses, 'called': called_funcs,
+                                           'calling': calling_funcs, 'paramcount': func.parameterCount, 'address': str(sym.getAddress()), 'sig': str(func.getSignature(False)), 'code': code,
+                                           'instructions': instructions, 'mnemonics': mnemonics, 'blocks': blocks, 'sym_type': str(sym.getSymbolType()), 'sym_source': str(sym.source), 'external': sym.external}
 
-        return self.esym_memo[key]
+                self.esym_memo_options[key] = (get_decomp_info, use_calling_counts)
+
+            return self.esym_memo[key]
 
     def setup_project(
             self,
@@ -1833,6 +1842,8 @@ class GhidraDiffEngine(GhidriffMarkdown, metaclass=ABCMeta):
 
         # reset global esym OTHERWISE this gets big
         self.esym_memo = {}
+        self.esym_memo_options = {}
+        self.esym_memo_locks = {}
 
         self.project.close(p1)
         self.project.close(p2)
